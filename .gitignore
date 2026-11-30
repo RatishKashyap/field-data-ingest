@@ -4,7 +4,7 @@ __pycache__/
 .venv/
 build/
 *.zip
-.terraform/
-*.tfstate
-*.tfstate.*
-.terraform.lock.hcl
+.aws-sam/
+.gradle/
+.kotlin/
+.idea/
