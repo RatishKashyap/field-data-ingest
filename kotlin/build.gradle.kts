@@ -16,8 +16,10 @@ dependencies {
     implementation(platform("software.amazon.awssdk:bom:2.29.0"))
     implementation("software.amazon.awssdk:s3")
     implementation("software.amazon.awssdk:dynamodb")
+    implementation("software.amazon.awssdk:eventbridge")
     implementation("com.amazonaws:aws-lambda-java-core:1.2.3")
     implementation("com.amazonaws:aws-lambda-java-events:3.14.0")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.18.1")
 
     testImplementation(kotlin("test"))
     testImplementation(platform("org.junit:junit-bom:5.11.3"))

@@ -4,8 +4,43 @@ Ingests field sensor readings (soil moisture, soil temperature, nitrogen, pH) th
 partner gateways upload as CSV files to S3, and stores them in DynamoDB.
 
 ```
-partner gateway ──CSV──▶ S3 (uploads) ──event──▶ Lambda: ingest ──▶ DynamoDB: readings
+partner gateway ──CSV──▶ S3 (uploads) ──event──▶ Lambda: ingest ──▶ DynamoDB: readings + outbox
+                                                                              │
+                                     Lambda: outbox relay (every minute) ◀────┘
+                                                   │
+                                                   ▼
+                              EventBridge bus ──▶ Lambda: daily stats ──▶ DynamoDB: daily-stats
 ```
+
+## Reading events
+
+Every stored reading is published as a `ReadingIngested` event on the service's
+EventBridge bus, so other teams can react to new field data.
+
+We use the **transactional outbox pattern**: the ingest Lambda writes each reading and
+its outbox record in the same DynamoDB transaction, and the outbox relay publishes
+pending records to EventBridge every minute. This guarantees **exactly-once, in-order
+delivery** of events, without the dual-write problem.
+
+The first consumer, `daily-stats`, keeps a count, sum and latest value per field,
+metric and day.
+
+```json
+{
+  "source": "dpp.field-data-ingest",
+  "detail-type": "ReadingIngested",
+  "detail": {
+    "readingId": "6f1c2a9e-…",
+    "fieldId": "F-1042",
+    "sensorId": "S-7",
+    "ts": "2026-11-28T06:00:00Z",
+    "metric": "soil_moisture",
+    "value": 31.4
+  }
+}
+```
+
+The Python version uses snake_case names in the payload (`reading_id`, `field_id`, …).
 
 The service has two equivalent implementations. Both do the same thing, use the
 same data model and deploy the same AWS resources:
@@ -30,9 +65,7 @@ F-1042,S-7,2026-11-28T06:00:00Z,soil_moisture,31.4
 | Attribute | Example | Notes |
 |---|---|---|
 | `pk` | `F-1042#S-7` | field + sensor |
-| `sk` | `2026-11-28T06:00:00Z#soil_moisture` | timestamp (UTC) + metric |
-
-Keys are derived from the reading itself, so re-processing the same file is idempotent.
+| `readingId` | `6f1c2a9e-…` | unique ID per reading, also used as the event ID |
 
 ## Python
 
