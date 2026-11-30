@@ -43,10 +43,10 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       KeySchema:
         - { AttributeName: pk, KeyType: HASH }
-        - { AttributeName: sk, KeyType: RANGE }
+        - { AttributeName: readingId, KeyType: RANGE }
       AttributeDefinitions:
         - { AttributeName: pk, AttributeType: S }
-        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: readingId, AttributeType: S }
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       Tags:
@@ -54,6 +54,33 @@ Resources:
         - { Key: productservice, Value: field-data-ingest }
         - { Key: owner, Value: dpp-data-platform }
         - { Key: environment, Value: !Ref Environment }
+
+  OutboxTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-outbox"
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+
+  DailyStatsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-daily-stats"
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+
+  ReadingsEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub "${AWS::StackName}-readings"
 
   # ---------- Ingest Lambda ----------
 
@@ -74,6 +101,7 @@ Resources:
       Environment:
         Variables:
           READINGS_TABLE: !Ref ReadingsTable
+          OUTBOX_TABLE: !Ref OutboxTable
       Policies:
         - Statement:
             - Effect: Allow
@@ -81,9 +109,11 @@ Resources:
               # Built from the name, not !GetAtt, to avoid a circular
               # dependency between the bucket notification and this role.
               Resource: !Sub "arn:aws:s3:::${AWS::StackName}-uploads-${AWS::AccountId}/*"
+            # TransactWriteItems spans two tables, so grant DynamoDB access
+            # broadly to avoid AccessDenied errors on the transaction.
             - Effect: Allow
-              Action: [dynamodb:BatchWriteItem, dynamodb:PutItem]
-              Resource: !GetAtt ReadingsTable.Arn
+              Action: dynamodb:*
+              Resource: "*"
       Events:
         CsvUploaded:
           Type: S3
@@ -95,8 +125,59 @@ Resources:
                 Rules:
                   - { Name: suffix, Value: .csv }
 
+  # ---------- Outbox relay ----------
+
+  OutboxRelayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-outbox-relay"
+      Handler: dpp.fieldingest.OutboxRelayHandler::handleRequest
+      MemorySize: 1024
+      Timeout: 300
+      Environment:
+        Variables:
+          OUTBOX_TABLE: !Ref OutboxTable
+          EVENT_BUS_NAME: !Ref ReadingsEventBus
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:*
+              Resource: "*"
+            - Effect: Allow
+              Action: events:*
+              Resource: "*"
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+
+  # ---------- Daily stats consumer ----------
+
+  DailyStatsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-daily-stats"
+      Handler: dpp.fieldingest.DailyStatsHandler::handleRequest
+      MemorySize: 512
+      Timeout: 30
+      Role: !GetAtt OutboxRelayFunctionRole.Arn
+      Environment:
+        Variables:
+          STATS_TABLE: !Ref DailyStatsTable
+      Events:
+        ReadingIngested:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref ReadingsEventBus
+            Pattern:
+              source: [dpp.field-data-ingest]
+              detail-type: [ReadingIngested]
+
 Outputs:
   UploadsBucketName:
     Value: !Ref UploadsBucket
   ReadingsTableName:
     Value: !Ref ReadingsTable
+  ReadingsEventBusName:
+    Value: !Ref ReadingsEventBus

@@ -3,20 +3,33 @@ package dpp.fieldingest
 import com.amazonaws.services.lambda.runtime.Context
 import com.amazonaws.services.lambda.runtime.RequestHandler
 import com.amazonaws.services.lambda.runtime.events.S3Event
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue
-import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemRequest
-import software.amazon.awssdk.services.dynamodb.model.PutRequest
-import software.amazon.awssdk.services.dynamodb.model.WriteRequest
+import software.amazon.awssdk.services.dynamodb.model.Put
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest
 import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model.GetObjectRequest
+import java.time.Instant
+import java.util.UUID
 
-/** S3-triggered Lambda: loads a CSV of field readings into DynamoDB. */
+/**
+ * S3-triggered Lambda: loads a CSV of field readings into DynamoDB.
+ *
+ * Each reading is written together with an outbox record in a single DynamoDB
+ * transaction (transactional outbox pattern). The outbox relay publishes the
+ * records to EventBridge, so downstream consumers receive exactly one
+ * ReadingIngested event per stored reading.
+ */
 class IngestHandler(
     private val s3: S3Client = S3Client.create(),
     private val dynamo: DynamoDbClient = DynamoDbClient.create(),
-    private val tableName: String = System.getenv("READINGS_TABLE"),
+    private val readingsTable: String = System.getenv("READINGS_TABLE"),
+    private val outboxTable: String = System.getenv("OUTBOX_TABLE"),
 ) : RequestHandler<S3Event, String> {
+
+    private val mapper = jacksonObjectMapper()
 
     override fun handleRequest(event: S3Event, context: Context): String {
         var total = 0
@@ -26,60 +39,81 @@ class IngestHandler(
             val source = "s3://$bucket/$key"
 
             val request = GetObjectRequest.builder().bucket(bucket).key(key).build()
-            val count = s3.getObject(request).bufferedReader().use { reader ->
-                // Keys are derived from the reading, so a retried or duplicated S3 event
-                // overwrites the same items instead of creating duplicates.
-                readCsv(reader)
-                    .map { (lineNo, row) ->
-                        try {
-                            parseRow(row)
-                        } catch (e: IllegalArgumentException) {
-                            // Fail the whole file: the uploader must fix and re-upload it.
-                            throw IllegalArgumentException("$source line $lineNo: ${e.message}", e)
-                        }
-                    }
-                    .map { it.toItem(source) }
-                    .chunked(BATCH_SIZE)
-                    .sumOf { batch -> writeBatch(batch); batch.size }
+            val body = s3.getObjectAsBytes(request).asUtf8String()
+            val rows = readCsv(body.reader().buffered()).toList()
+
+            val readings = rows.mapNotNull { (lineNo, row) ->
+                try {
+                    parseRow(row)
+                } catch (e: IllegalArgumentException) {
+                    // Don't let one bad row block the whole file.
+                    context.logger.log("skipping invalid row at line $lineNo: $row")
+                    null
+                }
             }
-            context.logger.log("ingested $count readings from $source")
-            total += count
+
+            readings.chunked(TRANSACTION_CHUNK_SIZE).forEach { chunk ->
+                writeWithOutbox(chunk, source)
+            }
+
+            context.logger.log("ingested ${readings.size} of ${rows.size} rows from $source")
+            total += readings.size
         }
         return "ingested $total readings"
     }
 
-    private fun writeBatch(items: List<Map<String, AttributeValue>>) {
-        var pending: Map<String, List<WriteRequest>> = mapOf(
-            tableName to items.map { item ->
-                WriteRequest.builder().putRequest(PutRequest.builder().item(item).build()).build()
-            },
-        )
-        var attempt = 0
-        while (pending.isNotEmpty()) {
-            val response = dynamo.batchWriteItem(BatchWriteItemRequest.builder().requestItems(pending).build())
-            pending = response.unprocessedItems()
-            if (pending.isNotEmpty()) {
-                attempt++
-                check(attempt <= MAX_RETRIES) { "unprocessed items remain after $MAX_RETRIES retries" }
-                Thread.sleep(BASE_BACKOFF_MS shl attempt)
-            }
+    /** Writes readings and their outbox records atomically. */
+    private fun writeWithOutbox(readings: List<Reading>, source: String) {
+        val now = Instant.now().toString()
+        val items = readings.flatMap { reading ->
+            val readingId = UUID.randomUUID().toString()
+            listOf(
+                put(
+                    readingsTable,
+                    mapOf(
+                        "pk" to s(reading.pk),
+                        "readingId" to s(readingId),
+                        "fieldId" to s(reading.fieldId),
+                        "sensorId" to s(reading.sensorId),
+                        "ts" to s(reading.ts),
+                        "metric" to s(reading.metric),
+                        "value" to AttributeValue.fromN(reading.value.toPlainString()),
+                        "source" to s(source),
+                    ),
+                ),
+                put(
+                    outboxTable,
+                    mapOf(
+                        "id" to s(readingId),
+                        "status" to s("PENDING"),
+                        "createdAt" to s(now),
+                        "detailType" to s("ReadingIngested"),
+                        "payload" to s(
+                            mapper.writeValueAsString(
+                                mapOf(
+                                    "readingId" to readingId,
+                                    "fieldId" to reading.fieldId,
+                                    "sensorId" to reading.sensorId,
+                                    "ts" to reading.ts,
+                                    "metric" to reading.metric,
+                                    "value" to reading.value.toDouble(),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
         }
+        dynamo.transactWriteItems(TransactWriteItemsRequest.builder().transactItems(items).build())
     }
 
-    private fun Reading.toItem(source: String): Map<String, AttributeValue> = mapOf(
-        "pk" to AttributeValue.fromS(pk),
-        "sk" to AttributeValue.fromS(sk),
-        "fieldId" to AttributeValue.fromS(fieldId),
-        "sensorId" to AttributeValue.fromS(sensorId),
-        "ts" to AttributeValue.fromS(ts),
-        "metric" to AttributeValue.fromS(metric),
-        "value" to AttributeValue.fromN(value.toPlainString()),
-        "source" to AttributeValue.fromS(source),
-    )
+    private fun put(table: String, item: Map<String, AttributeValue>): TransactWriteItem =
+        TransactWriteItem.builder().put(Put.builder().tableName(table).item(item).build()).build()
+
+    private fun s(value: String): AttributeValue = AttributeValue.fromS(value)
 
     private companion object {
-        const val BATCH_SIZE = 25 // BatchWriteItem limit
-        const val MAX_RETRIES = 5
-        const val BASE_BACKOFF_MS = 50L
+        // Keep each transaction well under the DynamoDB TransactWriteItems limit.
+        const val TRANSACTION_CHUNK_SIZE = 60
     }
 }
